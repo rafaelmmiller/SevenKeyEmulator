@@ -1,0 +1,11 @@
+
+- [ ] play button:
+  - press: play
+  - hold: move in the track w dial
+- [ ] record button:
+  - press: arm/disarm record for track
+  - hold: change record modes w dial? still needs to decide
+    - idea: changes the Type: Clean, Cassette, Reel, VHS
+- [ ] 1 button for master
+- [ ] 1 button for effects
+- [ ] 1 button for playing mode (like, sequencer, arpeggiator, ...)
