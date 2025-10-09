@@ -136,6 +136,26 @@ function drawKeyboard(keysPressed) {
     textAlign(RIGHT, BOTTOM);
     text('M', displayX + displayW - 8, displayY + displayH - 4);
   }
+  // Record indicator (top-right): show when record is armed or recording
+  if (window.Controller && Controller.state) {
+    const st = Controller.state;
+    const selTr = st.selectedTrack || 1;
+    const armed = !!(st.recordArmedByTrack && st.recordArmedByTrack[selTr]);
+    const active = !!st.recordingActive;
+    if (armed || active) {
+      if (active) {
+        noStroke();
+        fill('red');
+        circle(displayX + displayW - 12, displayY + 12, 10);
+      } else {
+        noFill();
+        stroke('red');
+        circle(displayX + displayW - 12, displayY + 12, 10);
+        stroke(0);
+      }
+      stroke(0);
+    }
+  }
 
   // Display text from Controller (function prompts, selected track, menus)
   fill(0);
@@ -170,9 +190,79 @@ function drawKeyboard(keysPressed) {
     const disp = Controller.getDisplay();
     text(`BPM ${disp.bpm}`, displayX + 8, displayY + displayH / 2 - 6);
   } else {
-    let displayText = dispText;
+    // Timecode at top-right (mm:ss:cc)
+    let timeText = '';
+    if (window.Controller && Controller.state) {
+      const t = Math.max(0, Controller.state.transportMs || 0);
+      const mm = Math.floor(t / 60000);
+      const ss = Math.floor((t % 60000) / 1000);
+      const cs = Math.floor((t % 1000) / 10); // centiseconds
+      const pad2 = (n) => (n < 10 ? '0' + n : '' + n);
+      timeText = `${pad2(mm)}:${pad2(ss)}:${pad2(cs)}`;
+    }
+    let displayText = timeText || dispText;
     if (selectedTrackText) displayText += `   ${selectedTrackText}`;
     text(displayText, displayX + displayW - 8, displayY + 8);
+  }
+
+  // Timeline: horizontal track line with event ticks and moving playhead
+  if (window.Controller && Controller.state) {
+    const st = Controller.state;
+    const left = displayX + 8;
+    const right = displayX + displayW - 8;
+    const midY = displayY + displayH / 2 + 10;
+    // base line
+    stroke(0);
+    line(left, midY, right, midY);
+    // scale: show ~4s across full width
+    const viewMs = 4000;
+    const widthPx = right - left;
+    const msToPx = widthPx / viewMs;
+    const tNow = st.transportMs || 0;
+    const centerX = left + widthPx / 2;
+    const rawPlayX = left + tNow * msToPx;
+    const scroll = Math.max(0, rawPlayX - centerX);
+    // grid ticks (beat and subdivisions)
+    const bpm = st.metronomeBpm || 120;
+    const beatMs = 60000 / bpm;
+    const subDiv = 4; // quarters of a beat (16th if in 4/4)
+    const leftMs = scroll / msToPx;
+    const rightMs = (scroll + widthPx) / msToPx;
+    // draw minor subdivision ticks
+    stroke(180);
+    const firstSubIndex = Math.floor(leftMs / (beatMs / subDiv));
+    for (let i = firstSubIndex; ; i++) {
+      const t = i * (beatMs / subDiv);
+      if (t > rightMs) break;
+      const x = left + t * msToPx - scroll;
+      const isBeat = (i % subDiv) === 0;
+      const h = isBeat ? 10 : 4;
+      line(x, midY - h, x, midY + h);
+    }
+    // draw events for all tracks
+    if (st.trackEvents) {
+      for (const trKey in st.trackEvents) {
+        const isSel = (parseInt(trKey, 10) === (st.selectedTrack || 1));
+        stroke(isSel ? 'black' : 150);
+        const events = st.trackEvents[trKey];
+        for (let i = 0; i < events.length; i++) {
+          const ev = events[i];
+          const x = left + ev.t * msToPx - scroll;
+          if (x >= left && x <= right) {
+            line(x, midY - 6, x, midY + 6);
+          }
+        }
+      }
+    }
+    // draw playhead
+    stroke(0);
+    const playX = Math.min(rawPlayX, centerX);
+    line(playX, midY - 12, playX, midY + 12);
+    // playhead marker
+    noStroke();
+    fill(0);
+    triangle(playX - 4, midY - 14, playX + 4, midY - 14, playX, midY - 6);
+    stroke(0);
   }
   pop();
 
@@ -190,8 +280,17 @@ function drawKeyboard(keysPressed) {
 
   // Third row: s d f (s wide, f wide)
   drawButton(keysPressed.includes("s"), 30, 200, 85, 55);
+  fill(0);
+  circle(90, 227, 35);
+  noFill();
   drawButton(keysPressed.includes("d"), 120, 200, 55, 55);
+  fill(0)
+  circle(148, 227, 35);
+  noFill();
   drawButton(keysPressed.includes("f"), 180, 200, 85, 55);
+  fill(0);
+  circle(205, 227, 35);
+  noFill();
 
   // Bottom row: z x c v (tall keys)
   drawButton(keysPressed.includes("z"), 30, 260, 55, 100);
@@ -215,7 +314,7 @@ function drawKeyboard(keysPressed) {
   } else {
     noFill();
   }
-  // Pointer angle: menu mode uses index/length; otherwise transpose semitones
+  // Pointer angle: menu mode uses index/length; bpm uses bpm; transport uses speed; otherwise transpose
   let angle = -HALF_PI;
   const disp = (window.Controller && Controller.getDisplay) ? Controller.getDisplay() : null;
   if (disp && disp.type === 'menu') {
@@ -225,6 +324,10 @@ function drawKeyboard(keysPressed) {
     // Map 40..240 BPM to 0..1 turn
     const t = (Math.min(240, Math.max(40, bpm)) - 40) / 200;
     angle = -HALF_PI + TWO_PI * t;
+  } else if (window.Controller && Controller.state && (Controller.state.transportPlaying || Controller.state.seekHoldActive)) {
+    // Center 0.0 (normal speed) at TOP; right is faster, left is slower/negative
+    const s = Math.max(-3, Math.min(3, window.Controller.state.transportSpeed || 0));
+    angle = -HALF_PI + s * (Math.PI / 6);
   } else {
     let semis = 0;
     if (typeof transposeSemitones === 'number') {
@@ -238,10 +341,18 @@ function drawKeyboard(keysPressed) {
   line(dialCX, dialCY, px, py);
   pop();
 
-  // Display numeric transpose inside dial
-  if (typeof transposeSemitones === 'number') {
-    fill(0);
-    textAlign(CENTER, CENTER);
+  // Dial center label: show speed when transport playing, else transpose
+  fill(0);
+  textAlign(CENTER, CENTER);
+  if (window.Controller && Controller.state && (Controller.state.transportPlaying || Controller.state.seekHoldActive)) {
+    const delta = window.Controller.state.transportSpeed || 0;
+    const factor = 1.0 + delta;
+    if (window.Controller.state.seekHoldActive) {
+      text('SEEK', dialCX, dialCY);
+    } else {
+      text(`x${factor.toFixed(2)}`, dialCX, dialCY);
+    }
+  } else if (typeof transposeSemitones === 'number') {
     text(`T:${transposeSemitones}`, dialCX, dialCY);
   }
 }

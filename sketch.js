@@ -22,6 +22,7 @@ let metronomeBpm = 120;
 let metronomeBeatIndex = 0; // 0..3
 let metronomeHoldPrev = false;
 let metronomePreviewStarted = false;
+let lastTransportPlaying = false;
 
 function midiToFreq(midi) {
   return 440 * Math.pow(2, (midi - 69) / 12);
@@ -92,6 +93,21 @@ function startChordForKey(chordKey) {
     // Drum one-shots by key
     triggerDrum(chordKey, degreeIndex);
   }
+
+  // Capture event if recording is active
+  if (window.Controller && Controller.state && Controller.state.recordingActive) {
+    const tr = Controller.state.recordingTrack;
+    if (tr) {
+      const relMs = (Controller.state.transportMs || 0) - (Controller.state.captureTransportStartMs || 0);
+      // one-shots list for drums
+      if (!Controller.state.trackEvents[tr]) Controller.state.trackEvents[tr] = [];
+      Controller.state.trackEvents[tr].push({ t: relMs, type: 'down', key: chordKey });
+      // sustained notes list for chords/bass
+      const id = `${tr}:${chordKey}`;
+      if (!Controller.state.activeNoteStartByTrackKey) Controller.state.activeNoteStartByTrackKey = {};
+      Controller.state.activeNoteStartByTrackKey[id] = relMs;
+    }
+  }
 }
 
 function stopChordForKey(chordKey) {
@@ -112,6 +128,25 @@ function stopChordForKey(chordKey) {
     }
   } else if (instrument === 'Finger') {
     // one-shots already stopped automatically
+  }
+
+  // Capture note up if recording
+  if (window.Controller && Controller.state && Controller.state.recordingActive) {
+    const tr = Controller.state.recordingTrack;
+    if (tr) {
+      const relMs = (Controller.state.transportMs || 0) - (Controller.state.captureTransportStartMs || 0);
+      if (!Controller.state.trackEvents[tr]) Controller.state.trackEvents[tr] = [];
+      Controller.state.trackEvents[tr].push({ t: relMs, type: 'up', key: chordKey });
+      // finalize sustained note duration
+      const id = `${tr}:${chordKey}`;
+      const startMs = Controller.state.activeNoteStartByTrackKey ? Controller.state.activeNoteStartByTrackKey[id] : undefined;
+      if (startMs !== undefined) {
+        const durMs = Math.max(0, relMs - startMs);
+        if (!Controller.state.notesByTrack[tr]) Controller.state.notesByTrack[tr] = [];
+        Controller.state.notesByTrack[tr].push({ t: startMs, durMs, key: chordKey });
+        delete Controller.state.activeNoteStartByTrackKey[id];
+      }
+    }
   }
 }
 
@@ -160,9 +195,7 @@ function startMetronome() {
   metronomeOn = true;
   if (window.Controller && Controller.state) Controller.state.metronomeOn = true;
   metronomeBeatIndex = 0;
-  const bpm = (window.Controller && Controller.state && Controller.state.metronomeBpm) || metronomeBpm;
-  metronomeBpm = bpm;
-  const intervalMs = (60 / bpm) * 1000;
+  const intervalMs = computeMetronomeIntervalMs();
   if (metronomeIntervalId) clearInterval(metronomeIntervalId);
   metronomeIntervalId = setInterval(() => {
     clickMetronome(metronomeBeatIndex);
@@ -185,15 +218,25 @@ function stopMetronome() {
 
 function refreshMetronomeTempoIfRunning() {
   if (!metronomeOn) return;
-  const bpm = (window.Controller && Controller.state && Controller.state.metronomeBpm) || metronomeBpm;
-  if (bpm === metronomeBpm && metronomeIntervalId) return;
-  metronomeBpm = bpm;
+  const intervalMs = computeMetronomeIntervalMs();
   if (metronomeIntervalId) clearInterval(metronomeIntervalId);
-  const intervalMs = (60 / bpm) * 1000;
   metronomeIntervalId = setInterval(() => {
     clickMetronome(metronomeBeatIndex);
     metronomeBeatIndex = (metronomeBeatIndex + 1) % 4;
   }, intervalMs);
+}
+
+function computeMetronomeIntervalMs() {
+  const bpm = (window.Controller && Controller.state && Controller.state.metronomeBpm) || metronomeBpm;
+  metronomeBpm = bpm;
+  let factor = 1.0;
+  if (!metronomePreviewStarted && window.Controller && Controller.state) {
+    const delta = Controller.state.transportSpeed || 0;
+    factor = Math.abs(1.0 + delta);
+    if (!isFinite(factor) || factor <= 0) factor = 1.0;
+  }
+  const effBpm = bpm * factor;
+  return (60 / effBpm) * 1000;
 }
 
 function clickMetronome(beatIndex) {
@@ -314,17 +357,17 @@ function draw() {
     activeFunction = (upd.state && upd.state.activeFunction) || null;
     // If controller adjusted BPM while running, refresh interval
     refreshMetronomeTempoIfRunning();
-    // Start preview tick only if BPM is adjusted during r-hold
+    // Start preview tick on r-hold start
     const rHold = !!(upd.state && upd.state.rHoldActive);
-    const rAdjusted = !!(upd.state && upd.state.rAdjusted);
-    if (rHold && rAdjusted && !metronomePreviewStarted && !metronomeOn) {
-      startMetronome();
-      metronomePreviewStarted = true;
+    if (rHold && !metronomeHoldPrev) {
+      if (!metronomeOn) { startMetronome(); metronomePreviewStarted = true; }
     }
     // r tap toggles metronome
     let didToggle = false;
     if (upd.state && upd.state.metronomeToggleRequested) {
-      if (metronomeOn) pauseMetronome(); else startMetronome();
+      if (window.Controller && Controller.state) {
+        Controller.state.metronomeOn = !Controller.state.metronomeOn;
+      }
       upd.state.metronomeToggleRequested = false;
       didToggle = true;
     }
@@ -336,6 +379,76 @@ function draw() {
       metronomePreviewStarted = false;
     }
     metronomeHoldPrev = rHold;
+  }
+
+  // Start/stop metronome based on transport state when metronomeOn flag is true
+  if (window.Controller && Controller.state && !metronomePreviewStarted) {
+    const playing = !!Controller.state.transportPlaying;
+    if (playing !== lastTransportPlaying) {
+      if (Controller.state.metronomeOn && playing && !metronomeOn) {
+        startMetronome();
+      } else if ((!playing) && metronomeOn) {
+        pauseMetronome();
+      }
+    }
+    refreshMetronomeTempoIfRunning();
+    lastTransportPlaying = playing;
+  }
+
+  // Maintain transport time for UI timeline (runs when transport playing or recording)
+  if (window.Controller && Controller.state) {
+    const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    const running = !!(Controller.state.recordingActive || Controller.state.transportPlaying);
+    if (running && !Controller.state.seekHoldActive) {
+      // tick by speed when transportPlaying; else sync to wall time (metronome/recording)
+      if (Controller.state.transportPlaying) {
+        const last = Controller.state.lastTransportTickMs || now;
+        const dt = now - last;
+        Controller.state.lastTransportTickMs = now;
+        // speed mapping: 0 means 1x; positive speeds go faster, negatives go reverse
+        const speedDelta = Controller.state.transportSpeed || 0.0;
+        const factor = 1.0 + speedDelta; // 0.0 -> 1x, 0.1 -> 1.1x, -0.5 -> 0.5x, <0 -> reverse
+        Controller.state.transportMs = Math.max(0, (Controller.state.transportMs || 0) + dt * factor);
+      } else {
+        if (!Controller.state.transportStartMs) {
+          const curMs = Controller.state.transportMs || 0;
+          Controller.state.transportStartMs = now - curMs;
+        }
+        Controller.state.transportMs = now - Controller.state.transportStartMs;
+      }
+    } else {
+      // pause transport timekeeping (retain current position)
+      Controller.state.transportStartMs = null;
+      Controller.state.lastTransportTickMs = null;
+    }
+  }
+
+  // Simple playback of recorded drum one-shots aligned to timeline
+  if (window.Controller && Controller.state && Controller.state.trackEvents) {
+    const st = Controller.state;
+    const nowMs = st.transportMs || 0;
+    const lastMs = st.lastPlaybackMs || 0;
+    const forward = (st.transportSpeed || 0) >= -1.0; // treat factor>=0 as forward
+    const factor = 1 + (st.transportSpeed || 0);
+    const instrument = st.currentInstrument || 'Chords';
+    // Only auto-play drums tracks when instrument is Drums or for all tracks with locked instrument Drums
+    for (const trKey in st.trackEvents) {
+      const trInst = st.tracksInstrument && st.tracksInstrument[trKey];
+      const playDrums = (trInst === 'Drums' || instrument === 'Drums');
+      if (!playDrums) continue;
+      const events = st.trackEvents[trKey];
+      for (let i = 0; i < events.length; i++) {
+        const ev = events[i];
+        if (ev.type !== 'down') continue; // one-shots
+        const t = ev.t + (st.captureTransportStartMs || 0);
+        if (factor >= 0) {
+          if (t > lastMs && t <= nowMs) triggerDrum(ev.key, 0);
+        } else {
+          if (t < lastMs && t >= nowMs) triggerDrum(ev.key, 0);
+        }
+      }
+    }
+    st.lastPlaybackMs = nowMs;
   }
 
   drawKeyboard(keysPressed);
